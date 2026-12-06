@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { createElement } from 'react';
 import { DesktopView } from './DesktopView';
 import { Window } from './Window';
-import { MOBILE_BREAKPOINT } from './constants';
+import { MOBILE_BREAKPOINT, TASKBAR_HEIGHT } from './constants';
 import { resetWindowIdSequence, useWindowStore } from './windowStore';
 import { calculateInteractionBounds } from './useDragResize';
 import type { AppDefinition, Viewport, WindowInstance } from './types';
@@ -103,12 +103,13 @@ describe('window store', () => {
     expect(restored?.height).toBe(desktopViewport.height - 40);
   });
 
-  it('re-clamps existing normal windows when the viewport changes', () => {
+  it('re-clamps existing normal windows above the taskbar when the viewport changes', () => {
     const window = makeWindow({ x: 700, y: 400, width: 350, height: 200 });
     useWindowStore.setState({ windows: [window] });
     useWindowStore.getState().setViewport({ width: 900, height: 500 });
     const updated = useWindowStore.getState().windows[0];
-    expect(updated).toMatchObject({ x: 550, y: 300, width: 350, height: 200 });
+    expect(updated).toMatchObject({ x: 550, y: 260, width: 350, height: 200 });
+    expect((updated?.y ?? 0) + (updated?.height ?? 0)).toBeLessThanOrEqual(500 - TASKBAR_HEIGHT);
   });
 
   it('auto-maximizes existing windows below the mobile breakpoint', () => {
@@ -256,6 +257,99 @@ describe('window store', () => {
     const z1Before = zIndexBefore.find((w) => w.id === id1)?.zIndex ?? 0;
     const z2Before = zIndexBefore.find((w) => w.id === id2)?.zIndex ?? 0;
     expect(z1Before < z2Before).toBe(z1After < z2After);
+  });
+
+  it('keeps restored unmaximized windows above taskbar across portrait 390x844 <-> landscape 844x390 rotations', () => {
+    const pinballBounds = { x: 24, y: 24, width: 650, height: 530 };
+    useWindowStore.getState().setViewport({ width: 1280, height: 720 });
+    const id = useWindowStore.getState().openWindow('pinball', 'Windows XP Pinball', { bounds: pinballBounds });
+
+    // Portrait mobile (auto-maximizes above taskbar)
+    useWindowStore.getState().setViewport({ width: 390, height: 844 });
+    let win = useWindowStore.getState().windows.find((w) => w.id === id)!;
+    expect(win.isMaximized).toBe(true);
+    expect(win).toMatchObject({ x: 0, y: 0, width: 390, height: 844 - TASKBAR_HEIGHT });
+
+    // Rotate portrait -> landscape at 844x390 (must not overlap taskbar!)
+    useWindowStore.getState().setViewport({ width: 844, height: 390 });
+    win = useWindowStore.getState().windows.find((w) => w.id === id)!;
+    expect(win.isMaximized).toBe(false);
+    expect(win.x).toBe(24);
+    expect(win.y).toBe(0);
+    expect(win.width).toBe(650);
+    expect(win.height).toBe(390 - TASKBAR_HEIGHT);
+    expect(win.x + win.width).toBeLessThanOrEqual(844);
+    expect(win.y + win.height).toBeLessThanOrEqual(390 - TASKBAR_HEIGHT);
+
+    // Repeated rotations remain drift-free and strictly above taskbar
+    for (let i = 0; i < 3; i++) {
+      useWindowStore.getState().setViewport({ width: 390, height: 844 });
+      win = useWindowStore.getState().windows.find((w) => w.id === id)!;
+      expect(win.isMaximized).toBe(true);
+      expect(win.y + win.height).toBeLessThanOrEqual(844 - TASKBAR_HEIGHT);
+
+      useWindowStore.getState().setViewport({ width: 844, height: 390 });
+      win = useWindowStore.getState().windows.find((w) => w.id === id)!;
+      expect(win.isMaximized).toBe(false);
+      expect(win).toMatchObject({ x: 24, y: 0, width: 650, height: 350 });
+    }
+  });
+
+  it('preserves position where possible, handles boundary/small viewports, maximized state, and multiple open windows on orientation changes', () => {
+    useWindowStore.getState().setViewport({ width: 1280, height: 800 });
+
+    // 1. Small unmaximized window that fits completely in 844x390 keeps exact position & size
+    const idFit = useWindowStore.getState().openWindow('terminal', 'Terminal', {
+      bounds: { x: 40, y: 30, width: 360, height: 220 },
+    });
+    // 2. Boundary window hugging bottom-right edge of desktop
+    const idEdge = useWindowStore.getState().openWindow('projects', 'Projects', {
+      bounds: { x: 960, y: 450, width: 320, height: 280 },
+    });
+    // 3. Manually maximized window
+    const idMax = useWindowStore.getState().openWindow('about', 'About');
+    useWindowStore.getState().maximizeWindow(idMax);
+
+    // Rotate -> landscape 844x390 (stays >= MOBILE_BREAKPOINT) -> portrait 390x844 -> landscape 844x390
+    useWindowStore.getState().setViewport({ width: 844, height: 390 });
+    const assertAllInBounds = (vw: number, vh: number) => {
+      for (const w of useWindowStore.getState().windows) {
+        expect(w.x).toBeGreaterThanOrEqual(0);
+        expect(w.y).toBeGreaterThanOrEqual(0);
+        expect(w.x + w.width).toBeLessThanOrEqual(vw);
+        expect(w.y + w.height).toBeLessThanOrEqual(Math.max(0, vh - TASKBAR_HEIGHT));
+      }
+    };
+    assertAllInBounds(844, 390);
+    expect(useWindowStore.getState().windows.find((w) => w.id === idFit)).toMatchObject({
+      x: 40,
+      y: 30,
+      width: 360,
+      height: 220,
+    });
+    expect(useWindowStore.getState().windows.find((w) => w.id === idMax)).toMatchObject({
+      isMaximized: true,
+      x: 0,
+      y: 0,
+      width: 844,
+      height: 350,
+    });
+
+    // Landscape -> portrait 390x844
+    useWindowStore.getState().setViewport({ width: 390, height: 844 });
+    assertAllInBounds(390, 844);
+
+    // Portrait -> landscape 844x390
+    useWindowStore.getState().setViewport({ width: 844, height: 390 });
+    assertAllInBounds(844, 390);
+    expect(useWindowStore.getState().windows.find((w) => w.id === idEdge)?.isMaximized).toBe(false);
+    expect(useWindowStore.getState().windows.find((w) => w.id === idMax)?.isMaximized).toBe(true);
+
+    // Small viewport heights below MIN_HEIGHT + TASKBAR_HEIGHT never overflow taskbar or produce negative bounds
+    useWindowStore.getState().setViewport({ width: 800, height: 150 });
+    assertAllInBounds(800, 150);
+    useWindowStore.getState().setViewport({ width: 800, height: 30 });
+    assertAllInBounds(800, 30);
   });
 });
 

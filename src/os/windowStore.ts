@@ -260,7 +260,7 @@ export const useWindowStore = create<WindowStoreState>((set, get) => ({
           return { ...window, ...maximizedBounds(safeViewport) };
         } else {
           if (window.isMaximized && window.autoMaximizedByMobile && window.restoreBounds) {
-            const restored = clampWindowBounds(window.restoreBounds, safeViewport, false);
+            const restored = clampWindowBounds(window.restoreBounds, safeViewport);
             return {
               ...window,
               ...restored,
@@ -272,8 +272,8 @@ export const useWindowStore = create<WindowStoreState>((set, get) => ({
           if (window.isMaximized) {
             return { ...window, ...maximizedBounds(safeViewport) };
           }
-          // Re-clamp normal windows against the browser viewport on resize.
-          return { ...window, ...clampWindowBounds(window, safeViewport, false) };
+          // Re-clamp normal windows against usable viewport bounds (reserving the taskbar).
+          return { ...window, ...clampWindowBounds(window, safeViewport) };
         }
       });
       return { viewport: safeViewport, windows };
