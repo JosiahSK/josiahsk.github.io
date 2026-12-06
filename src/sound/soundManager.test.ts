@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { soundManager, playSystemSound, AUTHENTIC_SOUND_MAP } from './soundManager';
+import { PinballAudio } from '../shell/apps/pinball/PinballAudio';
 import type { SoundSettings } from './soundManager';
 import { SYNTHESIZERS } from './soundSynthesis';
 import type { SystemSoundId } from './soundSynthesis';
@@ -262,5 +263,135 @@ describe('SoundManager', () => {
     const start = Date.now();
     await soundManager.playSystemSoundWithCompletion('logoff');
     expect(Date.now() - start).toBeLessThan(1000);
+  });
+
+  it('skips /sounds/authentic/*.wav 404 probes in production mode, plays bundled fallback WAVs, and caches repeated playback', async () => {
+    soundManager.__setAuthenticProbeEnabledForTesting(false);
+    soundManager.setSoundScheme('windows-original');
+
+    const startSpy = vi.fn();
+    const decodeSpy = vi.fn().mockResolvedValue({ duration: 0.25 } as AudioBuffer);
+    (window as unknown as { AudioContext: unknown }).AudioContext = class {
+      state = 'running';
+      currentTime = 0;
+      destination = {};
+      resume = vi.fn().mockResolvedValue(undefined);
+      createGain = vi.fn().mockReturnValue({
+        gain: { setValueAtTime: vi.fn() },
+        connect: vi.fn(),
+      });
+      createBufferSource = vi.fn().mockReturnValue({
+        buffer: null,
+        connect: vi.fn(),
+        start: startSpy,
+        onended: null,
+      });
+      decodeAudioData = decodeSpy;
+    };
+
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'audio/wav' }),
+      arrayBuffer: async () => new ArrayBuffer(16),
+    } as unknown as Response);
+    global.fetch = fetchMock;
+
+    // Preload in public/production mode must never probe /sounds/authentic/
+    soundManager.unlockAudio();
+    soundManager.preloadCoreSounds();
+    await new Promise((r) => setTimeout(r, 15));
+
+    const calledUrlsAfterPreload = fetchMock.mock.calls.map((c) => String(c[0]));
+    expect(calledUrlsAfterPreload.some((u) => u.includes('/sounds/authentic/'))).toBe(false);
+    expect(calledUrlsAfterPreload).toContain('/sounds/logon.wav');
+    expect(calledUrlsAfterPreload).toContain('/sounds/logoff.wav');
+    expect(soundManager.isAuthenticSchemeAvailable()).toBe(false);
+
+    // Repeated sound playback for bundled click.wav fetches only once and replays cached AudioBuffer
+    soundManager.playSystemSound('click');
+    await new Promise((r) => setTimeout(r, 15));
+    expect(startSpy).toHaveBeenCalledTimes(1);
+
+    const clickFetchCountAfterFirst = fetchMock.mock.calls.filter((c) => String(c[0]).includes('/sounds/click.wav')).length;
+    expect(clickFetchCountAfterFirst).toBe(1);
+
+    // Wait past 45ms debounce and replay click
+    await new Promise((r) => setTimeout(r, 60));
+    soundManager.playSystemSound('click');
+    expect(startSpy).toHaveBeenCalledTimes(2);
+    const clickFetchCountAfterRepeat = fetchMock.mock.calls.filter((c) => String(c[0]).includes('/sounds/click.wav')).length;
+    expect(clickFetchCountAfterRepeat).toBe(1);
+    expect(calledUrlsAfterPreload.some((u) => u.includes('/sounds/authentic/'))).toBe(false);
+  });
+
+  it('resumes suspended AudioContext on user interaction and tab visibility return for SoundManager and PinballAudio', async () => {
+    soundManager.__setAuthenticProbeEnabledForTesting(false);
+    soundManager.setSoundScheme('windows-original');
+
+    let ctxState: 'suspended' | 'running' = 'suspended';
+    const startSpy = vi.fn();
+    const resumeSpy = vi.fn(async () => {
+      ctxState = 'running';
+    });
+
+    (window as unknown as { AudioContext: unknown }).AudioContext = class {
+      get state() {
+        return ctxState;
+      }
+      currentTime = 0;
+      destination = {};
+      resume = resumeSpy;
+      createGain = vi.fn().mockReturnValue({
+        gain: {
+          setValueAtTime: vi.fn(),
+          exponentialRampToValueAtTime: vi.fn(),
+        },
+        connect: vi.fn(),
+      });
+      createOscillator = vi.fn().mockReturnValue({
+        type: 'triangle',
+        frequency: { setValueAtTime: vi.fn(), exponentialRampToValueAtTime: vi.fn() },
+        connect: vi.fn(),
+        start: startSpy,
+        stop: vi.fn(),
+      });
+      createBufferSource = vi.fn().mockReturnValue({
+        buffer: null,
+        connect: vi.fn(),
+        start: startSpy,
+        onended: null,
+      });
+      decodeAudioData = vi.fn().mockResolvedValue({ duration: 0.2 } as AudioBuffer);
+      close = vi.fn().mockResolvedValue(undefined);
+    };
+
+    // AudioContext is lazily created on first interaction / unlock
+    expect(soundManager.getAudioContextState()).toBe('none');
+    expect(soundManager.unlockAudio()).toBe(true);
+    expect(resumeSpy).toHaveBeenCalled();
+
+    // Simulate tab going hidden then visible while suspended
+    ctxState = 'suspended';
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    const callsBeforeVisible = resumeSpy.mock.calls.length;
+
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(resumeSpy.mock.calls.length).toBeGreaterThan(callsBeforeVisible);
+
+    // PinballAudio resumes cleanly on visibility return & plays flipper sound cleanly
+    const pinballAudio = new PinballAudio();
+    ctxState = 'suspended';
+    pinballAudio.unlock();
+    pinballAudio.play({ type: 'flipper', side: 'left' });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(startSpy).toHaveBeenCalled();
+
+    ctxState = 'suspended';
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(ctxState).toBe('running');
+    pinballAudio.dispose();
   });
 });

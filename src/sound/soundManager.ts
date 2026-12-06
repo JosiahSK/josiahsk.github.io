@@ -2,8 +2,8 @@
  * Centralized Windows XP Sound Manager.
  *
  * Manages AudioContext lifecycle, master volume, muting, sound schemes,
- * profile-isolated settings, debounce prevention, authentic uncompressed WAV playback,
- * and fail-safe procedural fallback.
+ * profile-isolated settings, debounce prevention, optional local authentic WAV playback,
+ * and zero-404 bundled fallback / Web Audio API synthesis.
  */
 
 import type { Persona } from '../app/appState';
@@ -40,8 +40,8 @@ const DEFAULT_SETTINGS: SoundSettings = {
 };
 
 /**
- * Authentic Windows XP system sound mapping.
- * Only events with genuine assigned audio in the default Windows XP sound scheme are mapped.
+ * Optional local-only Windows XP system sound mapping.
+ * Never redistributed in public production builds.
  */
 export const AUTHENTIC_SOUND_MAP: Partial<Record<SystemSoundId, string>> = {
   logon: 'Windows XP Logon Sound.wav',
@@ -68,30 +68,50 @@ export const AUTHENTIC_SOUND_MAP: Partial<Record<SystemSoundId, string>> = {
   'window-maximize': 'Windows XP Restore.wav',
   beep: 'Windows XP Default.wav',
   'default-beep': 'Windows XP Default.wav',
-  // Note: Open Program, Close Program, Menu Popup, Question are unassigned (None) in Windows XP Default scheme
 };
 
 /**
- * Standard fallback audio file mapping for public distribution or non-authentic environments.
+ * Bundled repo-owned procedural WAV assets shipped under public/sounds/.
  */
 export const FALLBACK_SOUND_MAP: Partial<Record<SystemSoundId, string>> = {
   logon: 'logon.wav',
   logoff: 'logoff.wav',
+  startup: 'logon.wav',
   shutdown: 'shutdown.wav',
   beep: 'beep.wav',
+  'default-beep': 'beep.wav',
   chord: 'chord.wav',
+  error: 'chord.wav',
+  'error-dialog': 'chord.wav',
   click: 'click.wav',
+  'menu-command': 'click.wav',
   ding: 'ding.wav',
+  warning: 'ding.wav',
+  exclamation: 'ding.wav',
+  'default-sound': 'ding.wav',
   notify: 'notify.wav',
+  information: 'notify.wav',
+  balloon: 'notify.wav',
+  question: 'question.wav',
   recycle: 'recycle.wav',
+  'recycle-bin-empty': 'recycle.wav',
   'window-close': 'window-close.wav',
   'window-minimize': 'window-minimize.wav',
   'window-open': 'window-open.wav',
   'window-restore': 'window-restore.wav',
+  'window-maximize': 'window-restore.wav',
   'menu-open': 'menu-open.wav',
   'menu-close': 'menu-close.wav',
   'menu-navigate': 'menu-navigate.wav',
 };
+
+function isTestMode(): boolean {
+  return typeof import.meta !== 'undefined' && import.meta.env?.MODE === 'test';
+}
+
+function isSuspendedOrInterrupted(state: string): boolean {
+  return state === 'suspended' || state === 'interrupted';
+}
 
 type SettingsListener = (settings: SoundSettings) => void;
 
@@ -103,8 +123,11 @@ class SoundManager {
   private listeners: Set<SettingsListener> = new Set();
   private lastPlayedTime: Map<string, number> = new Map();
   private isUnlocked = false;
+  private hasPreloadedCore = false;
+  private visibilityListenerAttached = false;
+  private authenticProbeOverrideForTesting: boolean | null = null;
 
-  // Authentic Audio Buffer Cache and State
+  // Audio Buffer Cache & Availability
   private audioBuffers: Map<string, AudioBuffer | null> = new Map();
   private fileAvailability: Map<string, boolean> = new Map();
   private loadingPromises: Map<string, Promise<AudioBuffer | null>> = new Map();
@@ -116,14 +139,19 @@ class SoundManager {
   private soundEventLog: { soundId: SystemSoundId; timestamp: number }[] = [];
 
   constructor() {
-    // Lazy initialization on first user gesture or profile selection
+    // Lazy initialization on first user gesture
   }
 
-  /**
-   * Helper to resolve the correct base path for public assets.
-   * If filename starts with 'Windows XP ', loads from authentic directory.
-   * Otherwise loads from general sounds directory.
-   */
+  public hasAuthenticAudioBundled(): boolean {
+    if (this.authenticProbeOverrideForTesting !== null) {
+      return this.authenticProbeOverrideForTesting;
+    }
+    if (isTestMode()) {
+      return true;
+    }
+    return typeof __AUTHENTIC_AUDIO_AVAILABLE__ !== 'undefined' ? Boolean(__AUTHENTIC_AUDIO_AVAILABLE__) : false;
+  }
+
   private getSoundAssetUrl(filename: string): string {
     const rawBase = (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.BASE_URL) || '/';
     const base = rawBase.endsWith('/') ? rawBase : `${rawBase}/`;
@@ -133,9 +161,18 @@ class SoundManager {
     return `${base}sounds/${encodeURIComponent(filename)}`;
   }
 
-  /**
-   * Initialize settings for a given user persona (Josiah or Guest).
-   */
+  private attachVisibilityRecovery(): void {
+    if (this.visibilityListenerAttached || typeof document === 'undefined') return;
+    this.visibilityListenerAttached = true;
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && this.audioCtx && isSuspendedOrInterrupted(this.audioCtx.state)) {
+        if (this.settings.soundEnabled && !this.settings.isMuted && this.settings.scheme !== 'no-sounds') {
+          this.audioCtx.resume().catch(() => {});
+        }
+      }
+    });
+  }
+
   public initProfile(persona: Persona): void {
     this.activePersona = persona;
     const stored = getProfileItem<SoundSettings>(persona, 'sound_settings', DEFAULT_SETTINGS);
@@ -146,7 +183,6 @@ class SoundManager {
     } else if (stored.scheme === 'xp-synthesized') {
       resolvedScheme = 'xp-synthesized';
     } else {
-      // Migrate legacy 'windows-default' or undefined to 'windows-original'
       resolvedScheme = 'windows-original';
     }
 
@@ -159,22 +195,15 @@ class SoundManager {
     this.updateMasterGain();
     this.notifyListeners();
 
-    // Trigger preload of core authentic sounds if audio context is active
-    if (this.isUnlocked) {
+    if (this.isUnlocked && !isTestMode()) {
       this.preloadCoreSounds();
     }
   }
 
-  /**
-   * Current active settings.
-   */
   public getSettings(): SoundSettings {
     return { ...this.settings };
   }
 
-  /**
-   * Subscribe to sound settings changes.
-   */
   public subscribe(listener: SettingsListener): () => void {
     this.listeners.add(listener);
     listener(this.getSettings());
@@ -200,20 +229,20 @@ class SoundManager {
     }
   }
 
-  /**
-   * Unlock AudioContext on the first genuine user gesture.
-   */
   public unlockAudio(): boolean {
     if (typeof window === 'undefined') return false;
     try {
-      const AudioCtxClass = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      const AudioCtxClass =
+        window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtxClass) return false;
 
       if (!this.audioCtx) {
         this.audioCtx = new AudioCtxClass();
       }
 
-      if (this.audioCtx.state === 'suspended') {
+      this.attachVisibilityRecovery();
+
+      if (isSuspendedOrInterrupted(this.audioCtx.state)) {
         this.audioCtx.resume().catch(() => {});
       }
 
@@ -224,7 +253,9 @@ class SoundManager {
       }
 
       this.isUnlocked = true;
-      this.preloadCoreSounds();
+      if (!isTestMode()) {
+        this.preloadCoreSounds();
+      }
       return true;
     } catch {
       return false;
@@ -234,12 +265,13 @@ class SoundManager {
   private updateMasterGain(): void {
     if (!this.masterGain || !this.audioCtx) return;
     try {
-      const targetGain = this.settings.isMuted || !this.settings.soundEnabled || this.settings.scheme === 'no-sounds'
-        ? 0
-        : this.settings.volume;
+      const targetGain =
+        this.settings.isMuted || !this.settings.soundEnabled || this.settings.scheme === 'no-sounds'
+          ? 0
+          : this.settings.volume;
       this.masterGain.gain.setValueAtTime(targetGain, this.audioCtx.currentTime);
     } catch {
-      // Ignore audio param errors in edge cases
+      // Ignore audio param errors cleanly
     }
   }
 
@@ -283,52 +315,38 @@ class SoundManager {
   }
 
   /**
-   * Preload essential authentic Windows XP audio files into memory.
+   * Preload essential WAV assets without triggering 404 probes for excluded proprietary files.
    */
   public preloadCoreSounds(): void {
-    if (typeof window === 'undefined') return;
-    const coreFiles = [
-      'Windows XP Logon Sound.wav',
-      'Windows XP Logoff Sound.wav',
-      'Windows XP Startup.wav',
-      'Windows XP Shutdown.wav',
-      'Windows XP Critical Stop.wav',
-      'Windows XP Exclamation.wav',
-      'Windows XP Error.wav',
-      'Windows XP Notify.wav',
-      'Windows XP Balloon.wav',
-      'Windows XP Ding.wav',
-      'Windows XP Recycle.wav',
-      'Windows XP Menu Command.wav',
-      'Windows XP Minimize.wav',
-      'Windows XP Restore.wav',
-      'Windows XP Start.wav',
-      'Windows XP Default.wav',
-    ];
-    coreFiles.forEach((file) => {
+    if (typeof window === 'undefined' || this.hasPreloadedCore) return;
+    this.hasPreloadedCore = true;
+
+    const authenticFiles = Object.values(AUTHENTIC_SOUND_MAP).filter(Boolean) as string[];
+    if (!this.hasAuthenticAudioBundled()) {
+      for (const file of new Set(authenticFiles)) {
+        this.fileAvailability.set(file, false);
+      }
+      // Preload transition WAVs from bundled public/sounds/ for instant login/logoff response
+      for (const bundled of ['logon.wav', 'logoff.wav']) {
+        this.loadAuthenticSound(bundled).catch(() => {});
+      }
+      return;
+    }
+
+    for (const file of new Set(authenticFiles)) {
       this.loadAuthenticSound(file).catch(() => {});
-    });
+    }
   }
 
-  /**
-   * Check whether an authentic sound file is known to be available.
-   * Returns:
-   *  true  - file verified reachable on the server (HTTP 200 with audio/wav)
-   *  false - file confirmed missing/failed (404, HTML SPA fallback, or network error)
-   *  undefined - pending verification
-   */
   public isSoundFileAvailable(filename: string): boolean | undefined {
     return this.fileAvailability.get(filename);
   }
 
-  /**
-   * Check whether the authentic sound scheme as a whole is available.
-   * In local development with all 16 WAV files installed, returns true.
-   * In public distribution builds where proprietary audio is excluded, returns false.
-   */
   public isAuthenticSchemeAvailable(): boolean {
+    if (!this.hasAuthenticAudioBundled()) {
+      return false;
+    }
     const coreFiles = Object.values(AUTHENTIC_SOUND_MAP).filter(Boolean) as string[];
-    // If any known file has been determined unavailable, the authentic scheme is unavailable
     for (const f of coreFiles) {
       if (this.fileAvailability.get(f) === false) {
         return false;
@@ -338,11 +356,15 @@ class SoundManager {
   }
 
   /**
-   * Load and decode an authentic Windows XP WAV file.
-   * If the file is missing (404 or SPA HTML), records failure and returns null without falling back to synthesis.
-   * Caches successful AudioBuffers without permanently locking in transient AudioContext states.
+   * Load and decode a WAV asset (authentic if bundled, or bundled fallback under /sounds/).
+   * Caches missing availability states and coalesces concurrent fetches to prevent repeated 404s.
    */
   public async loadAuthenticSound(filename: string): Promise<AudioBuffer | null> {
+    if (filename.startsWith('Windows XP ') && !this.hasAuthenticAudioBundled()) {
+      this.fileAvailability.set(filename, false);
+      return null;
+    }
+
     if (this.fileAvailability.get(filename) === false) {
       return null;
     }
@@ -360,33 +382,27 @@ class SoundManager {
       try {
         const url = this.getSoundAssetUrl(filename);
         const resp = await fetch(url);
-        const contentType = resp.headers.get('content-type') || '';
+        const contentType = resp.headers?.get('content-type') || '';
 
-        // If file returns 404 or returns SPA index.html fallback, asset is missing
         if (!resp.ok || contentType.includes('text/html')) {
           this.fileAvailability.set(filename, false);
           return null;
         }
 
-        // Asset is confirmed present and served with valid audio MIME type
         this.fileAvailability.set(filename, true);
         const arrayBuffer = await resp.arrayBuffer();
 
-        // Ensure AudioContext is initialized
         if (!this.audioCtx) {
           this.unlockAudio();
         }
         if (!this.audioCtx) {
-          // AudioContext not unlocked by user gesture yet; asset availability is still confirmed true
           return null;
         }
 
-        // Clone arrayBuffer for decodeAudioData (which detaches on decode)
         const audioBuffer = await this.audioCtx.decodeAudioData(arrayBuffer.slice(0));
         this.audioBuffers.set(filename, audioBuffer);
         return audioBuffer;
       } catch {
-        // If fetch failed completely (network failure)
         if (this.fileAvailability.get(filename) === undefined) {
           this.fileAvailability.set(filename, false);
         }
@@ -400,21 +416,53 @@ class SoundManager {
     return loadPromise;
   }
 
-  /**
-   * Play a system sound event.
-   *
-   * Includes duplicate suppression (debounce per soundId), mute checks,
-   * authentic WAV playback with AudioBuffer decoding, and fail-safe handling.
-   */
+  private async resolveWavAssetForSound(
+    soundId: SystemSoundId,
+  ): Promise<{ buffer: AudioBuffer; filename: string } | null> {
+    const authenticFilename = AUTHENTIC_SOUND_MAP[soundId];
+    if (
+      authenticFilename &&
+      this.hasAuthenticAudioBundled() &&
+      this.fileAvailability.get(authenticFilename) !== false
+    ) {
+      const authBuf = this.audioBuffers.get(authenticFilename) || (await this.loadAuthenticSound(authenticFilename));
+      if (authBuf) {
+        return { buffer: authBuf, filename: authenticFilename };
+      }
+    }
+
+    const fallbackFilename = FALLBACK_SOUND_MAP[soundId];
+    if (fallbackFilename && this.fileAvailability.get(fallbackFilename) !== false) {
+      const fbBuf = this.audioBuffers.get(fallbackFilename) || (await this.loadAuthenticSound(fallbackFilename));
+      if (fbBuf) {
+        return { buffer: fbBuf, filename: fallbackFilename };
+      }
+    }
+
+    return null;
+  }
+
+  private getCachedWavForSound(soundId: SystemSoundId): AudioBuffer | null {
+    const authenticFilename = AUTHENTIC_SOUND_MAP[soundId];
+    if (authenticFilename && this.hasAuthenticAudioBundled()) {
+      const cached = this.audioBuffers.get(authenticFilename);
+      if (cached) return cached;
+    }
+    const fallbackFilename = FALLBACK_SOUND_MAP[soundId];
+    if (fallbackFilename) {
+      const cached = this.audioBuffers.get(fallbackFilename);
+      if (cached) return cached;
+    }
+    return null;
+  }
+
   public playSystemSound(soundId: SystemSoundId): void {
     if (typeof window === 'undefined') return;
 
-    // Check mute / disabled / scheme
     if (!this.settings.soundEnabled || this.settings.isMuted || this.settings.scheme === 'no-sounds') {
       return;
     }
 
-    // Debounce duplicate triggers within 45ms to avoid rerender/double-click echo
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const lastPlayed = this.lastPlayedTime.get(soundId) || 0;
     if (now - lastPlayed < 45) {
@@ -424,76 +472,100 @@ class SoundManager {
     this.soundEventLog.push({ soundId, timestamp: now });
 
     try {
-      // Ensure audio context is ready
       this.unlockAudio();
       if (!this.audioCtx || !this.masterGain) return;
 
-      if (this.audioCtx.state === 'suspended') {
-        this.audioCtx.resume().catch(() => {});
-      }
-
-      // Route based on active sound scheme
       if (this.settings.scheme === 'windows-original' || this.settings.scheme === 'windows-default') {
-        const authenticFilename = AUTHENTIC_SOUND_MAP[soundId];
-        if (!authenticFilename) {
-          // Event has no audio in authentic Windows XP default scheme (e.g., window open/close)
-          return;
-        }
-
-        const cachedBuffer = this.audioBuffers.get(authenticFilename);
+        const cachedBuffer = this.getCachedWavForSound(soundId);
         if (cachedBuffer) {
           this.playAudioBuffer(cachedBuffer);
         } else {
-          // Asynchronously load and play once ready; if missing, remains silent (NO synthesized fallback)
-          this.loadAuthenticSound(authenticFilename).then((buffer) => {
-            if (buffer && this.settings.scheme !== 'no-sounds' && !this.settings.isMuted && this.settings.soundEnabled) {
-              this.playAudioBuffer(buffer);
+          void this.resolveWavAssetForSound(soundId).then((resolved) => {
+            if (
+              resolved &&
+              this.settings.scheme !== 'no-sounds' &&
+              !this.settings.isMuted &&
+              this.settings.soundEnabled
+            ) {
+              this.playAudioBuffer(resolved.buffer);
             }
-          }).catch(() => {});
+          });
         }
       } else if (this.settings.scheme === 'xp-synthesized') {
-        const synth = SYNTHESIZERS[soundId];
-        if (synth) {
-          synth(this.audioCtx, this.masterGain);
-        }
+        this.playSynthSound(soundId);
       }
     } catch (err) {
-      // Audio playback must never crash the UI
       console.warn(`[SoundManager] Could not play sound "${soundId}":`, err);
     }
   }
 
-  /**
-   * Internal helper to play a decoded AudioBuffer through the master gain node.
-   */
-  private playAudioBuffer(buffer: AudioBuffer): void {
+  private playSynthSound(soundId: SystemSoundId): void {
     if (!this.audioCtx || !this.masterGain) return;
-    try {
-      const source = this.audioCtx.createBufferSource();
-      source.buffer = buffer;
-      source.connect(this.masterGain);
-      source.start(0);
-    } catch (err) {
-      console.warn('[SoundManager] playAudioBuffer error:', err);
+    const synth = SYNTHESIZERS[soundId];
+    if (!synth) return;
+
+    const trigger = () => {
+      if (!this.audioCtx || !this.masterGain) return;
+      synth(this.audioCtx, this.masterGain);
+    };
+
+    if (isSuspendedOrInterrupted(this.audioCtx.state)) {
+      const requestedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      this.audioCtx
+        .resume()
+        .then(() => {
+          const elapsed = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - requestedAt;
+          if (elapsed <= 250 && this.audioCtx?.state === 'running') {
+            trigger();
+          }
+        })
+        .catch(() => {});
+      return;
     }
+    trigger();
   }
 
-  /**
-   * Play a system sound event and return a Promise that resolves when the audio
-   * has finished playing (or immediately if muted/unsupported/silent).
-   * Includes duplicate suppression and a safety timeout fallback.
-   */
+  private playAudioBuffer(buffer: AudioBuffer): void {
+    if (!this.audioCtx || !this.masterGain) return;
+
+    const startSource = () => {
+      if (!this.audioCtx || !this.masterGain) return;
+      try {
+        const source = this.audioCtx.createBufferSource();
+        source.buffer = buffer;
+        source.connect(this.masterGain);
+        source.start(0);
+      } catch (err) {
+        console.warn('[SoundManager] playAudioBuffer error:', err);
+      }
+    };
+
+    if (isSuspendedOrInterrupted(this.audioCtx.state)) {
+      const requestedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      this.audioCtx
+        .resume()
+        .then(() => {
+          const elapsed = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - requestedAt;
+          if (elapsed <= 250 && this.audioCtx?.state === 'running') {
+            startSource();
+          }
+        })
+        .catch(() => {});
+      return;
+    }
+
+    startSource();
+  }
+
   public playSystemSoundWithCompletion(soundId: SystemSoundId): Promise<void> {
     if (typeof window === 'undefined') {
       return Promise.resolve();
     }
 
-    // Check mute / disabled / scheme
     if (!this.settings.soundEnabled || this.settings.isMuted || this.settings.scheme === 'no-sounds') {
       return Promise.resolve();
     }
 
-    // Deduplication: if this sound is already playing with completion, return the existing active Promise
     const existing = this.activeCompletionPromises.get(soundId);
     if (existing) {
       return existing;
@@ -517,7 +589,7 @@ class SoundManager {
         return;
       }
 
-      if (this.audioCtx.state === 'suspended') {
+      if (isSuspendedOrInterrupted(this.audioCtx.state)) {
         await Promise.race([
           this.audioCtx.resume().catch(() => {}),
           new Promise<void>((resolve) => setTimeout(resolve, 150)),
@@ -525,37 +597,9 @@ class SoundManager {
       }
 
       if (this.settings.scheme === 'windows-original' || this.settings.scheme === 'windows-default') {
-        const authenticFilename = AUTHENTIC_SOUND_MAP[soundId];
-        let buffer: AudioBuffer | null = null;
-        let resolvedFilename = '';
+        const resolved = await this.resolveWavAssetForSound(soundId);
 
-        if (authenticFilename) {
-          buffer = this.audioBuffers.get(authenticFilename) || null;
-          if (!buffer) {
-            buffer = await this.loadAuthenticSound(authenticFilename);
-          }
-          if (buffer) {
-            resolvedFilename = authenticFilename;
-          }
-        }
-
-        // If authentic file is missing (e.g., in public distribution build where authentic is purged),
-        // try fallback sound asset (e.g. logoff.wav)
-        if (!buffer) {
-          const fallbackFilename = FALLBACK_SOUND_MAP[soundId];
-          if (fallbackFilename) {
-            buffer = this.audioBuffers.get(fallbackFilename) || null;
-            if (!buffer) {
-              buffer = await this.loadAuthenticSound(fallbackFilename);
-            }
-            if (buffer) {
-              resolvedFilename = fallbackFilename;
-            }
-          }
-        }
-
-        if (!buffer) {
-          // No audio buffer available; resolve safely without hanging UI
+        if (!resolved) {
           this.playbackTelemetry = {
             soundId,
             resolvedFile: 'none',
@@ -568,13 +612,15 @@ class SoundManager {
             requestCount: this.soundRequestCounts.get(soundId) || 1,
           };
           if (typeof window !== 'undefined') {
-            (window as unknown as { __SOUND_TELEMETRY__?: AudioPlaybackTelemetry }).__SOUND_TELEMETRY__ = this.playbackTelemetry;
+            (window as unknown as { __SOUND_TELEMETRY__?: AudioPlaybackTelemetry }).__SOUND_TELEMETRY__ =
+              this.playbackTelemetry;
           }
           return;
         }
 
-        // Re-check mute/disabled or autoplay-blocked suspended state before awaiting hardware playback
-        if (!this.settings.soundEnabled || this.settings.isMuted || this.audioCtx.state === 'suspended') {
+        const { buffer, filename: resolvedFilename } = resolved;
+
+        if (!this.settings.soundEnabled || this.settings.isMuted || isSuspendedOrInterrupted(this.audioCtx.state)) {
           return;
         }
 
@@ -608,7 +654,8 @@ class SoundManager {
                 };
 
                 if (typeof window !== 'undefined') {
-                  (window as unknown as { __SOUND_TELEMETRY__?: AudioPlaybackTelemetry }).__SOUND_TELEMETRY__ = this.playbackTelemetry;
+                  (window as unknown as { __SOUND_TELEMETRY__?: AudioPlaybackTelemetry }).__SOUND_TELEMETRY__ =
+                    this.playbackTelemetry;
                 }
 
                 resolve();
@@ -616,7 +663,6 @@ class SoundManager {
             };
 
             source.onended = () => settle('onended');
-            // Safety timeout: buffer duration + 350ms, max 4500ms
             const durationMs = Math.ceil((buffer.duration || 2.0) * 1000) + 350;
             const timeoutId = setTimeout(() => settle('timeout'), Math.min(durationMs, 4500));
 
@@ -629,8 +675,8 @@ class SoundManager {
       } else if (this.settings.scheme === 'xp-synthesized') {
         const synth = SYNTHESIZERS[soundId];
         if (synth) {
-          synth(this.audioCtx, this.masterGain);
-          const synthDurationMs = soundId === 'logoff' ? 1200 : (soundId === 'logon' ? 1500 : 500);
+          this.playSynthSound(soundId);
+          const synthDurationMs = soundId === 'logoff' ? 1200 : soundId === 'logon' ? 1500 : 500;
           return new Promise<void>((resolve) => {
             setTimeout(resolve, synthDurationMs);
           });
@@ -639,6 +685,10 @@ class SoundManager {
     } catch (err) {
       console.warn(`[SoundManager] playSystemSoundWithCompletion error for "${soundId}":`, err);
     }
+  }
+
+  public getAudioContextState(): AudioContextState | 'none' {
+    return this.audioCtx ? this.audioCtx.state : 'none';
   }
 
   public getPlaybackTelemetry(): AudioPlaybackTelemetry | null {
@@ -653,9 +703,10 @@ class SoundManager {
     this.soundEventLog = [];
   }
 
-  /**
-   * Reset internal state for test harnesses.
-   */
+  public __setAuthenticProbeEnabledForTesting(enabled: boolean | null): void {
+    this.authenticProbeOverrideForTesting = enabled;
+  }
+
   public __resetForTesting(): void {
     this.audioCtx = null;
     this.masterGain = null;
@@ -671,21 +722,26 @@ class SoundManager {
     this.soundRequestCounts.clear();
     this.soundEventLog = [];
     this.isUnlocked = false;
+    this.hasPreloadedCore = false;
+    this.authenticProbeOverrideForTesting = null;
   }
 }
 
-// Global Singleton Instance
 export const soundManager = new SoundManager();
 
 if (typeof window !== 'undefined') {
   (window as unknown as { __SOUND_MANAGER__?: SoundManager }).__SOUND_MANAGER__ = soundManager;
-  const handleFirstInteraction = () => {
+  const handleUserGesture = () => {
     soundManager.unlockAudio();
-    window.removeEventListener('pointerdown', handleFirstInteraction, true);
-    window.removeEventListener('keydown', handleFirstInteraction, true);
+    if (soundManager.getAudioContextState() === 'running') {
+      window.removeEventListener('pointerdown', handleUserGesture, true);
+      window.removeEventListener('keydown', handleUserGesture, true);
+      window.removeEventListener('touchend', handleUserGesture, true);
+    }
   };
-  window.addEventListener('pointerdown', handleFirstInteraction, true);
-  window.addEventListener('keydown', handleFirstInteraction, true);
+  window.addEventListener('pointerdown', handleUserGesture, true);
+  window.addEventListener('keydown', handleUserGesture, true);
+  window.addEventListener('touchend', handleUserGesture, true);
 }
 
 export function playSystemSound(soundId: SystemSoundId): void {

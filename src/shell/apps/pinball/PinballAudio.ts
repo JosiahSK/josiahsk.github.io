@@ -14,6 +14,7 @@ export class PinballAudio {
   private ctx: AudioContext | null = null;
   private localEnabled = true;
   private lastBumperAt = 0;
+  private visibilityHandler: (() => void) | null = null;
 
   public setEnabled(enabled: boolean): void {
     this.localEnabled = enabled;
@@ -25,7 +26,7 @@ export class PinballAudio {
 
   public unlock(): void {
     const ctx = this.ensureContext();
-    if (ctx && ctx.state === 'suspended') {
+    if (ctx && (ctx.state === 'suspended' || (ctx.state as string) === 'interrupted')) {
       void ctx.resume().catch(() => {});
     }
   }
@@ -44,6 +45,16 @@ export class PinballAudio {
     if (!this.ctx) {
       try {
         this.ctx = new Ctor();
+        if (typeof document !== 'undefined' && !this.visibilityHandler) {
+          this.visibilityHandler = () => {
+            if (!document.hidden && this.ctx && (this.ctx.state === 'suspended' || (this.ctx.state as string) === 'interrupted')) {
+              if (this.localEnabled && this.isGloballyEnabled()) {
+                void this.ctx.resume().catch(() => {});
+              }
+            }
+          };
+          document.addEventListener('visibilitychange', this.visibilityHandler);
+        }
       } catch {
         return null;
       }
@@ -61,10 +72,24 @@ export class PinballAudio {
     const ctx = this.ensureContext();
     if (!ctx) return;
 
-    if (ctx.state === 'suspended') {
-      void ctx.resume().catch(() => {});
+    if (ctx.state === 'suspended' || (ctx.state as string) === 'interrupted') {
+      const requestedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      void ctx
+        .resume()
+        .then(() => {
+          const elapsed = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - requestedAt;
+          if (elapsed <= 180 && ctx.state === 'running') {
+            this.renderEvent(ctx, event);
+          }
+        })
+        .catch(() => {});
+      return;
     }
 
+    this.renderEvent(ctx, event);
+  }
+
+  private renderEvent(ctx: AudioContext, event: PinballSoundEvent): void {
     const now = ctx.currentTime;
 
     switch (event.type) {
@@ -185,6 +210,10 @@ export class PinballAudio {
   }
 
   public dispose(): void {
+    if (this.visibilityHandler && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.visibilityHandler);
+      this.visibilityHandler = null;
+    }
     if (this.ctx) {
       void this.ctx.close().catch(() => {});
       this.ctx = null;

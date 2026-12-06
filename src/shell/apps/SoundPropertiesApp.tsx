@@ -56,7 +56,16 @@ export function SoundPropertiesApp() {
 
   useEffect(() => {
     let mounted = true;
-    // Check file availability on mount and pre-verify files
+    if (!soundManager.hasAuthenticAudioBundled()) {
+      const unsubscribe = soundManager.subscribe((newSettings) => {
+        setSettings(newSettings);
+      });
+      return () => {
+        mounted = false;
+        unsubscribe();
+      };
+    }
+    // Check file availability on mount and pre-verify files only when authentic bundle is present
     Promise.all(
       PROGRAM_EVENTS.map(async (ev) => {
         if (ev.authenticFile) {

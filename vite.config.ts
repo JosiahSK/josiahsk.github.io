@@ -3,18 +3,25 @@ import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
 
-export default defineConfig(({ mode }) => {
+export default defineConfig(({ command, mode }) => {
   const env = loadEnv(mode, process.cwd(), '');
   const cliBaseArg = process.argv.find((a) => a.startsWith('--base='));
   const cliBase = cliBaseArg ? cliBaseArg.split('=')[1] : null;
   const rawBase = cliBase || process.env.VITE_BASE_PATH || env.VITE_BASE_PATH || '/';
   const base = rawBase.endsWith('/') ? rawBase : `${rawBase}/`;
+  const hasAuthenticAudio =
+    command === 'serve' &&
+    mode !== 'test' &&
+    fs.existsSync(path.resolve(process.cwd(), 'public', 'sounds', 'authentic'));
 
   let resolvedCommand = '';
   let resolvedOutDir = 'dist';
 
   return {
     base,
+    define: {
+      __AUTHENTIC_AUDIO_AVAILABLE__: JSON.stringify(hasAuthenticAudio),
+    },
     plugins: [
       react(),
       {

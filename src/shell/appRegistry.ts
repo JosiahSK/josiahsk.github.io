@@ -1,4 +1,4 @@
-import { createElement } from 'react';
+import { Suspense, createElement, lazy, type ComponentType } from 'react';
 import type { Persona } from '../app/appState';
 import type { AppDefinition, WindowBounds, WindowId } from '../os/types';
 import { useWindowStore } from '../os/windowStore';
@@ -11,11 +11,9 @@ import { ResumeApp } from './apps/ResumeApp';
 import { PinballContainer } from './apps/PinballContainer';
 import { RobotGameContainer } from './apps/RobotGameContainer';
 import { TerminalApp } from './apps/TerminalApp';
-import { PaintApp } from './apps/PaintApp';
 import { SoundPropertiesApp } from './apps/SoundPropertiesApp';
 import { ControlPanelApp } from './apps/ControlPanelApp';
 import { MyComputerApp } from './apps/MyComputerApp';
-import { MediaPlayerApp } from './apps/MediaPlayerApp';
 import { RecycleBinApp } from './apps/RecycleBinApp';
 import { ImageViewerApp } from './apps/ImageViewerApp';
 import { ServicesApp } from './apps/ServicesApp';
@@ -37,6 +35,37 @@ export interface RegisteredApp extends AppDefinition {
   defaultBounds?: Partial<WindowBounds>;
   desktopLabel?: string;
 }
+
+
+function createLazyWindowApp(
+  loader: () => Promise<{ default: ComponentType }>,
+  loadingLabel: string,
+): ComponentType {
+  const LazyComponent = lazy(loader);
+  return function LazyWindowApp() {
+    return createElement(
+      Suspense,
+      {
+        fallback: createElement(
+          'div',
+          { style: { padding: 16, fontSize: 12, color: '#1f2937' } },
+          loadingLabel,
+        ),
+      },
+      createElement(LazyComponent),
+    );
+  };
+}
+
+const LazyMediaPlayerApp = createLazyWindowApp(
+  () => import('./apps/MediaPlayerApp').then((m) => ({ default: m.MediaPlayerApp })),
+  'Loading Windows Media Player...',
+);
+
+const LazyPaintApp = createLazyWindowApp(
+  () => import('./apps/PaintApp').then((m) => ({ default: m.PaintApp })),
+  'Loading Paint...',
+);
 
 function createPlaceholderComponent(title: string) {
   return function PlaceholderAppComponent() {
@@ -109,7 +138,7 @@ export const APP_REGISTRY: RegisteredApp[] = [
   {
     id: 'media-player',
     title: 'Windows Media Player',
-    component: MediaPlayerApp,
+    component: LazyMediaPlayerApp,
     singleton: true,
     personas: ['personal', 'company'],
     onDesktop: false,
@@ -261,7 +290,7 @@ export const APP_REGISTRY: RegisteredApp[] = [
     id: 'paint',
     title: 'untitled - Paint',
     desktopLabel: 'Paint',
-    component: PaintApp,
+    component: LazyPaintApp,
     singleton: true,
     personas: ['personal', 'company'],
     onDesktop: true,
