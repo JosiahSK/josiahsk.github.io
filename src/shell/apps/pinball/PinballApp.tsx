@@ -4,7 +4,7 @@ import {
   useEffect,
   useRef,
   useState,
-  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import { WindowContext } from '../../../os/Window';
@@ -71,6 +71,10 @@ export function PinballApp() {
   const leftPointersRef = useRef<Set<number>>(new Set());
   const rightPointersRef = useRef<Set<number>>(new Set());
   const launchPointersRef = useRef<Set<number>>(new Set());
+  const canvasMouseLeftRef = useRef<boolean>(false);
+  const canvasMouseRightRef = useRef<boolean>(false);
+  const pausedByRestartModalRef = useRef<boolean>(false);
+  const pausedByHelpModalRef = useRef<boolean>(false);
   const leftKeysRef = useRef<Set<string>>(new Set());
   const rightKeysRef = useRef<Set<string>>(new Set());
   const lastHudSyncRef = useRef<number>(0);
@@ -93,8 +97,14 @@ export function PinballApp() {
   const syncFlipperInputState = useCallback((): void => {
     const game = gameRef.current;
     if (!game) return;
-    const leftActive = leftPointersRef.current.size > 0 || leftKeysRef.current.size > 0;
-    const rightActive = rightPointersRef.current.size > 0 || rightKeysRef.current.size > 0;
+    const leftActive =
+      leftPointersRef.current.size > 0 ||
+      leftKeysRef.current.size > 0 ||
+      canvasMouseLeftRef.current;
+    const rightActive =
+      rightPointersRef.current.size > 0 ||
+      rightKeysRef.current.size > 0 ||
+      canvasMouseRightRef.current;
     game.setFlipperPressed('left', leftActive);
     game.setFlipperPressed('right', rightActive);
     syncHudNow();
@@ -104,6 +114,8 @@ export function PinballApp() {
     leftPointersRef.current.clear();
     rightPointersRef.current.clear();
     launchPointersRef.current.clear();
+    canvasMouseLeftRef.current = false;
+    canvasMouseRightRef.current = false;
     leftKeysRef.current.clear();
     rightKeysRef.current.clear();
     gameRef.current?.releaseAllControls();
@@ -215,6 +227,8 @@ export function PinballApp() {
 
   const handleStartOrNewGame = useCallback((): void => {
     audioRef.current?.unlock();
+    pausedByRestartModalRef.current = false;
+    pausedByHelpModalRef.current = false;
     setConfirmRestart(false);
     setShowHelp(false);
     releaseAllInputs();
@@ -222,6 +236,17 @@ export function PinballApp() {
     syncHudNow();
     drawNow();
   }, [drawNow, releaseAllInputs, syncHudNow]);
+
+  const handleCloseConfirmRestart = useCallback((): void => {
+    const shouldResume = pausedByRestartModalRef.current;
+    pausedByRestartModalRef.current = false;
+    setConfirmRestart(false);
+    if (shouldResume) {
+      gameRef.current?.resume();
+      syncHudNow();
+      drawNow();
+    }
+  }, [drawNow, syncHudNow]);
 
   const handleRequestRestart = useCallback((): void => {
     const game = gameRef.current;
@@ -231,7 +256,10 @@ export function PinballApp() {
       return;
     }
     if (game.phase === 'playing' || game.phase === 'launching' || game.phase === 'ball-lost') {
+      pausedByRestartModalRef.current = true;
       game.pause();
+    } else {
+      pausedByRestartModalRef.current = false;
     }
     releaseAllInputs();
     setConfirmRestart(true);
@@ -243,6 +271,8 @@ export function PinballApp() {
     const game = gameRef.current;
     if (!game) return;
     audioRef.current?.unlock();
+    pausedByRestartModalRef.current = false;
+    pausedByHelpModalRef.current = false;
     releaseAllInputs();
     game.togglePause();
     syncHudNow();
@@ -258,25 +288,41 @@ export function PinballApp() {
     });
   }, []);
 
+  const handleCloseHelp = useCallback((): void => {
+    const shouldResume = pausedByHelpModalRef.current;
+    pausedByHelpModalRef.current = false;
+    setShowHelp(false);
+    if (shouldResume) {
+      gameRef.current?.resume();
+      syncHudNow();
+      drawNow();
+    }
+  }, [drawNow, syncHudNow]);
+
   const handleToggleHelp = useCallback((): void => {
     const game = gameRef.current;
-    setShowHelp((prev) => {
-      const next = !prev;
-      if (next && game && (game.phase === 'playing' || game.phase === 'launching')) {
-        game.pause();
-        releaseAllInputs();
-        syncHudNow();
-        drawNow();
-      }
-      return next;
-    });
-  }, [drawNow, releaseAllInputs, syncHudNow]);
+    if (showHelp) {
+      handleCloseHelp();
+      return;
+    }
+    if (game && (game.phase === 'playing' || game.phase === 'launching')) {
+      pausedByHelpModalRef.current = true;
+      game.pause();
+      releaseAllInputs();
+      syncHudNow();
+      drawNow();
+    } else {
+      pausedByHelpModalRef.current = false;
+    }
+    setShowHelp(true);
+  }, [drawNow, handleCloseHelp, releaseAllInputs, showHelp, syncHudNow]);
 
   // Global keyboard bindings strictly scoped to active focused window
   useEffect(() => {
     if (!active) return;
 
     const handleKeyDown = (e: KeyboardEvent): void => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (isEditableElement(e.target)) return;
       const game = gameRef.current;
       if (!game) return;
@@ -286,12 +332,12 @@ export function PinballApp() {
       if (e.key === 'Escape') {
         if (confirmRestart) {
           e.preventDefault();
-          setConfirmRestart(false);
+          handleCloseConfirmRestart();
           return;
         }
         if (showHelp) {
           e.preventDefault();
-          setShowHelp(false);
+          handleCloseHelp();
           return;
         }
       }
@@ -403,6 +449,8 @@ export function PinballApp() {
     active,
     confirmRestart,
     drawNow,
+    handleCloseConfirmRestart,
+    handleCloseHelp,
     handleRequestRestart,
     handleTogglePause,
     releaseAllInputs,
@@ -479,10 +527,99 @@ export function PinballApp() {
     }
   };
 
-  const onRootKeyDownCapture = (e: ReactKeyboardEvent<HTMLDivElement>): void => {
-    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
-      e.stopPropagation();
+  const syncCanvasMouseButtons = useCallback(
+    (buttonsMask: number): void => {
+      canvasMouseLeftRef.current = (buttonsMask & 1) !== 0;
+      canvasMouseRightRef.current = (buttonsMask & 2) !== 0;
+      syncFlipperInputState();
+    },
+    [syncFlipperInputState],
+  );
+
+  const onCanvasPointerDown = (e: ReactPointerEvent<HTMLCanvasElement>): void => {
+    if (e.button === 1) return;
+    audioRef.current?.unlock();
+    e.currentTarget.focus({ preventScroll: true });
+    try {
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+    } catch {
+      // Ignore synthetic events
     }
+    const game = gameRef.current;
+    if (!game || (game.phase !== 'launching' && game.phase !== 'playing')) {
+      return;
+    }
+    if (e.pointerType !== 'touch' && e.pointerType !== 'pen') {
+      const curMask = (canvasMouseLeftRef.current ? 1 : 0) | (canvasMouseRightRef.current ? 2 : 0);
+      const nextMask =
+        e.buttons !== 0
+          ? e.buttons
+          : curMask | (e.button === 2 ? 2 : e.button === 0 ? 1 : 0);
+      syncCanvasMouseButtons(nextMask);
+      return;
+    }
+    const rect = e.currentTarget.getBoundingClientRect();
+    const isRightHalf = rect.width > 0 && e.clientX - rect.left >= rect.width / 2;
+    const set = isRightHalf ? rightPointersRef.current : leftPointersRef.current;
+    set.add(e.pointerId);
+    syncFlipperInputState();
+  };
+
+  const onCanvasPointerMove = (e: ReactPointerEvent<HTMLCanvasElement>): void => {
+    if (e.pointerType !== 'touch' && e.pointerType !== 'pen') {
+      if (canvasMouseLeftRef.current || canvasMouseRightRef.current || (e.buttons & 3) !== 0) {
+        syncCanvasMouseButtons(e.buttons);
+      }
+    }
+  };
+
+  const onCanvasPointerEnd = (e: ReactPointerEvent<HTMLCanvasElement>): void => {
+    if (e.pointerType !== 'touch' && e.pointerType !== 'pen') {
+      if (e.type === 'pointercancel' || e.type === 'lostpointercapture') {
+        syncCanvasMouseButtons(0);
+      } else {
+        const curMask = (canvasMouseLeftRef.current ? 1 : 0) | (canvasMouseRightRef.current ? 2 : 0);
+        const nextMask =
+          e.buttons !== 0
+            ? e.buttons & 3
+            : curMask & ~(e.button === 0 ? 1 : e.button === 2 ? 2 : 3);
+        syncCanvasMouseButtons(nextMask);
+      }
+      return;
+    }
+    const changedL = leftPointersRef.current.delete(e.pointerId);
+    const changedR = rightPointersRef.current.delete(e.pointerId);
+    if (changedL || changedR) {
+      syncFlipperInputState();
+    }
+  };
+
+  const onCanvasMouseDown = (e: ReactMouseEvent<HTMLCanvasElement>): void => {
+    if (e.button === 1) return;
+    const game = gameRef.current;
+    if (!game || (game.phase !== 'launching' && game.phase !== 'playing')) {
+      return;
+    }
+    if (e.buttons !== 0) {
+      syncCanvasMouseButtons(e.buttons);
+    } else if (e.button === 0 || e.button === 2) {
+      const curMask = (canvasMouseLeftRef.current ? 1 : 0) | (canvasMouseRightRef.current ? 2 : 0);
+      syncCanvasMouseButtons(curMask | (e.button === 2 ? 2 : 1));
+    }
+  };
+
+  const onCanvasMouseUp = (e: ReactMouseEvent<HTMLCanvasElement>): void => {
+    if (e.button === 1) return;
+    if (e.buttons !== 0) {
+      syncCanvasMouseButtons(e.buttons);
+    } else {
+      const curMask = (canvasMouseLeftRef.current ? 1 : 0) | (canvasMouseRightRef.current ? 2 : 0);
+      syncCanvasMouseButtons(curMask & ~(e.button === 0 ? 1 : e.button === 2 ? 2 : 3));
+    }
+  };
+
+  const onPlayfieldContextMenu = (e: ReactMouseEvent<HTMLElement>): void => {
+    e.preventDefault();
   };
 
   const canPause = hud.phase === 'playing' || hud.phase === 'paused' || hud.phase === 'launching';
@@ -505,7 +642,6 @@ export function PinballApp() {
       data-balls={hud.ballsRemaining}
       data-rank={hud.rankTitle}
       data-mission={hud.missionId}
-      onKeyDownCapture={onRootKeyDownCapture}
     >
       {/* Classic thin Windows 95/XP Menu Strip matching Game | Options | Help */}
       <nav className="pinball-menu-strip" aria-label="Pinball Game Menu">
@@ -539,12 +675,24 @@ export function PinballApp() {
       </nav>
 
       {/* Left Main Area: Pure Black Cabinet Backdrop + Playfield Stage */}
-      <div className="pinball-stage" ref={stageRef}>
+      <div
+        className="pinball-stage"
+        ref={stageRef}
+        onContextMenu={onPlayfieldContextMenu}
+      >
         <canvas
           ref={canvasRef}
           className="pinball-canvas"
           tabIndex={0}
           aria-label="Windows XP Space Cadet Pinball playfield canvas"
+          onPointerDown={onCanvasPointerDown}
+          onPointerMove={onCanvasPointerMove}
+          onPointerUp={onCanvasPointerEnd}
+          onPointerCancel={onCanvasPointerEnd}
+          onLostPointerCapture={onCanvasPointerEnd}
+          onMouseDown={onCanvasMouseDown}
+          onMouseUp={onCanvasMouseUp}
+          onContextMenu={onPlayfieldContextMenu}
         />
 
         {hud.phase === 'ready' && !showHelp && !confirmRestart && (
@@ -641,7 +789,7 @@ export function PinballApp() {
                 <button
                   type="button"
                   className="pinball-secondary-btn"
-                  onClick={() => setConfirmRestart(false)}
+                  onClick={handleCloseConfirmRestart}
                 >
                   Cancel
                 </button>
@@ -673,7 +821,7 @@ export function PinballApp() {
                 <button
                   type="button"
                   className="pinball-primary-btn"
-                  onClick={() => setShowHelp(false)}
+                  onClick={handleCloseHelp}
                 >
                   Close
                 </button>
@@ -724,7 +872,11 @@ export function PinballApp() {
       </aside>
 
       {/* Bottom Slim Controls Bar */}
-      <div className="pinball-controls-deck" aria-label="Touch Flipper and Plunger Controls">
+      <div
+        className="pinball-controls-deck"
+        aria-label="Touch Flipper and Plunger Controls"
+        onContextMenu={onPlayfieldContextMenu}
+      >
         <button
           type="button"
           className={`pinball-flipper-btn${hud.leftFlipperPressed ? ' pressed' : ''}`}

@@ -244,6 +244,109 @@ describe('PinballApp & Portfolio Desktop Integration', () => {
     expect(rightBtn.getAttribute('aria-pressed')).toBe('false');
     expect((container!.querySelector('.pinball-app') as HTMLElement).dataset.phase).toBe('paused');
   });
+
+  it('supports ArrowLeft/ArrowRight on focused canvas, canvas left/right mouse buttons, scoped contextmenu suppression, Ctrl+R pass-through, and seamless Restart cancel', () => {
+    root = createRoot(container!);
+    act(() => {
+      root!.render(
+        createElement(
+          WindowContext.Provider,
+          { value: { windowId: 'win-pinball', isFocused: true, isMinimized: false } },
+          createElement(PinballApp),
+        ),
+      );
+    });
+
+    const appEl = container!.querySelector('.pinball-app') as HTMLElement;
+    const canvas = container!.querySelector('canvas.pinball-canvas') as HTMLCanvasElement;
+    const leftBtn = container!.querySelector('button[data-flipper="left"]') as HTMLButtonElement;
+    const rightBtn = container!.querySelector('button[data-flipper="right"]') as HTMLButtonElement;
+
+    const startBtn = Array.from(container!.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Start Game'),
+    )!;
+    act(() => {
+      startBtn.click();
+    });
+    expect(appEl.dataset.phase).toBe('launching');
+
+    // Dispatch ArrowLeft / ArrowRight directly on canvas so React capture phase is exercised
+    act(() => {
+      canvas.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+    });
+    expect(leftBtn.getAttribute('aria-pressed')).toBe('true');
+    act(() => {
+      canvas.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+    });
+    expect(leftBtn.getAttribute('aria-pressed')).toBe('false');
+
+    act(() => {
+      canvas.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+    });
+    expect(rightBtn.getAttribute('aria-pressed')).toBe('true');
+    act(() => {
+      canvas.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+    });
+    expect(rightBtn.getAttribute('aria-pressed')).toBe('false');
+
+    // Mouse left & right press/hold directly on canvas actuate respective flippers
+    act(() => {
+      canvas.dispatchEvent(new MouseEvent('mousedown', { button: 0, buttons: 1, bubbles: true, cancelable: true }));
+    });
+    expect(leftBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(rightBtn.getAttribute('aria-pressed')).toBe('false');
+
+    // Chorded right button while left held
+    act(() => {
+      canvas.dispatchEvent(new MouseEvent('mousedown', { button: 2, buttons: 3, bubbles: true, cancelable: true }));
+    });
+    expect(leftBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(rightBtn.getAttribute('aria-pressed')).toBe('true');
+
+    act(() => {
+      canvas.dispatchEvent(new MouseEvent('mouseup', { button: 2, buttons: 1, bubbles: true, cancelable: true }));
+    });
+    expect(leftBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(rightBtn.getAttribute('aria-pressed')).toBe('false');
+
+    act(() => {
+      canvas.dispatchEvent(new MouseEvent('mouseup', { button: 0, buttons: 0, bubbles: true, cancelable: true }));
+    });
+    expect(leftBtn.getAttribute('aria-pressed')).toBe('false');
+
+    // Right-click contextmenu suppressed inside canvas, allowed outside Pinball
+    const canvasCtx = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+    const bodyCtx = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+    act(() => {
+      canvas.dispatchEvent(canvasCtx);
+      document.body.dispatchEvent(bodyCtx);
+    });
+    expect(canvasCtx.defaultPrevented).toBe(true);
+    expect(bodyCtx.defaultPrevented).toBe(false);
+
+    // Ctrl+R does not hijack browser reload into Restart Game confirmation
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', ctrlKey: true, cancelable: true }));
+    });
+    expect(container!.textContent).not.toContain('Restart Game?');
+    expect(appEl.dataset.phase).toBe('launching');
+
+    // Plain R opens Restart confirmation, Cancel returns cleanly to launching instead of paused
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', cancelable: true }));
+    });
+    expect(container!.textContent).toContain('Restart Game?');
+    expect(appEl.dataset.phase).toBe('paused');
+
+    const cancelBtn = Array.from(container!.querySelectorAll('button')).find((b) =>
+      b.textContent?.trim() === 'Cancel',
+    )!;
+    act(() => {
+      cancelBtn.click();
+    });
+    expect(container!.textContent).not.toContain('Restart Game?');
+    expect(appEl.dataset.phase).toBe('launching');
+  });
 });
 
 
