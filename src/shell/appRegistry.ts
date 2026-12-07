@@ -1,4 +1,4 @@
-import { Suspense, createElement, lazy, type ComponentType } from 'react';
+import { Component, Suspense, createElement, lazy, useState, type ComponentType, type ErrorInfo, type ReactNode } from 'react';
 import type { Persona } from '../app/appState';
 import type { AppDefinition, WindowBounds, WindowId } from '../os/types';
 import { useWindowStore } from '../os/windowStore';
@@ -37,22 +37,112 @@ export interface RegisteredApp extends AppDefinition {
 }
 
 
-function createLazyWindowApp(
+interface LazyErrorBoundaryProps {
+  appTitle: string;
+  onRetry: () => void;
+  children?: ReactNode;
+}
+
+interface LazyErrorBoundaryState {
+  hasError: boolean;
+  errorMessage: string;
+}
+
+/**
+ * Isolates lazy-loaded XP application import/render failures inside the window frame
+ * so a failed chunk fetch renders a retryable fallback instead of crashing the shell.
+ */
+class LazyWindowErrorBoundary extends Component<LazyErrorBoundaryProps, LazyErrorBoundaryState> {
+  public override state: LazyErrorBoundaryState = { hasError: false, errorMessage: '' };
+
+  public static getDerivedStateFromError(error: Error): LazyErrorBoundaryState {
+    return {
+      hasError: true,
+      errorMessage: error.message || 'Unable to load application chunk.',
+    };
+  }
+
+  public override componentDidCatch(error: Error, errorInfo: ErrorInfo): void {
+    console.error(`[${this.props.appTitle}] lazy chunk error boundary caught:`, error, errorInfo);
+  }
+
+  public override render(): ReactNode {
+    if (this.state.hasError) {
+      return createElement(
+        'div',
+        {
+          role: 'alert',
+          style: {
+            padding: 16,
+            color: '#991b1b',
+            textAlign: 'center',
+            fontFamily: 'Tahoma, Geneva, sans-serif',
+          },
+        },
+        createElement(
+          'p',
+          { style: { margin: '0 0 6px' } },
+          createElement('strong', null, `Failed to load ${this.props.appTitle}.`),
+        ),
+        createElement(
+          'p',
+          { style: { margin: '0 0 10px', fontSize: 11, color: '#4b5563' } },
+          this.state.errorMessage,
+        ),
+        createElement(
+          'button',
+          {
+            type: 'button',
+            onClick: () => {
+              this.setState({ hasError: false, errorMessage: '' });
+              this.props.onRetry();
+            },
+            style: { padding: '3px 12px', fontSize: 11, cursor: 'pointer' },
+          },
+          'Retry',
+        ),
+      );
+    }
+    return this.props.children;
+  }
+}
+
+export function createLazyWindowApp(
   loader: () => Promise<{ default: ComponentType }>,
   loadingLabel: string,
+  appTitle = 'application',
 ): ComponentType {
-  const LazyComponent = lazy(loader);
+  let cachedLazy: ComponentType | null = null;
+
   return function LazyWindowApp() {
+    const [, setRetryAttempt] = useState(0);
+    // Reuse one lazy() wrapper across normal open/close/reopen; recreated only after a failed load clears cachedLazy.
+    if (!cachedLazy) {
+      cachedLazy = lazy(() =>
+        loader().catch((err) => {
+          cachedLazy = null;
+          throw err;
+        }),
+      );
+    }
+
     return createElement(
-      Suspense,
+      LazyWindowErrorBoundary,
       {
-        fallback: createElement(
-          'div',
-          { style: { padding: 16, fontSize: 12, color: '#1f2937' } },
-          loadingLabel,
-        ),
+        appTitle,
+        onRetry: () => setRetryAttempt((attempt) => attempt + 1),
       },
-      createElement(LazyComponent),
+      createElement(
+        Suspense,
+        {
+          fallback: createElement(
+            'div',
+            { style: { padding: 16, fontSize: 12, color: '#1f2937' } },
+            loadingLabel,
+          ),
+        },
+        createElement(cachedLazy),
+      ),
     );
   };
 }
@@ -60,11 +150,13 @@ function createLazyWindowApp(
 const LazyMediaPlayerApp = createLazyWindowApp(
   () => import('./apps/MediaPlayerApp').then((m) => ({ default: m.MediaPlayerApp })),
   'Loading Windows Media Player...',
+  'Windows Media Player',
 );
 
 const LazyPaintApp = createLazyWindowApp(
   () => import('./apps/PaintApp').then((m) => ({ default: m.PaintApp })),
   'Loading Paint...',
+  'Paint',
 );
 
 function createPlaceholderComponent(title: string) {

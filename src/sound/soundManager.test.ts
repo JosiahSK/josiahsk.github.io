@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { soundManager, playSystemSound, AUTHENTIC_SOUND_MAP } from './soundManager';
+import { soundManager, playSystemSound, AUTHENTIC_SOUND_MAP, FALLBACK_SOUND_MAP } from './soundManager';
 import { PinballAudio } from '../shell/apps/pinball/PinballAudio';
 import type { SoundSettings } from './soundManager';
 import { SYNTHESIZERS } from './soundSynthesis';
@@ -393,5 +393,130 @@ describe('SoundManager', () => {
     document.dispatchEvent(new Event('visibilitychange'));
     expect(ctxState).toBe('running');
     pinballAudio.dispose();
+  });
+
+  it('covers all 30 SystemSoundId values in FALLBACK_SOUND_MAP and SYNTHESIZERS, and enforces volume/mute gain', async () => {
+    soundManager.__setAuthenticProbeEnabledForTesting(false);
+    soundManager.setSoundScheme('windows-original');
+
+    const gainSetSpy = vi.fn();
+    const startSpy = vi.fn();
+    const decodeSpy = vi.fn().mockResolvedValue({ duration: 0.15 } as AudioBuffer);
+    (window as unknown as { AudioContext: unknown }).AudioContext = class {
+      state = 'running';
+      currentTime = 0;
+      destination = {};
+      resume = vi.fn().mockResolvedValue(undefined);
+      createGain = vi.fn().mockReturnValue({
+        gain: { setValueAtTime: gainSetSpy },
+        connect: vi.fn(),
+      });
+      createBufferSource = vi.fn().mockReturnValue({
+        buffer: null,
+        connect: vi.fn(),
+        start: startSpy,
+        onended: null,
+      });
+      decodeAudioData = decodeSpy;
+      close = vi.fn().mockResolvedValue(undefined);
+    };
+
+    const bundledFiles = new Set([
+      'beep.wav',
+      'chord.wav',
+      'click.wav',
+      'ding.wav',
+      'logoff.wav',
+      'logon.wav',
+      'menu-close.wav',
+      'menu-navigate.wav',
+      'menu-open.wav',
+      'notify.wav',
+      'question.wav',
+      'recycle.wav',
+      'shutdown.wav',
+      'window-close.wav',
+      'window-minimize.wav',
+      'window-open.wav',
+      'window-restore.wav',
+    ]);
+
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'audio/wav' }),
+      arrayBuffer: async () => new ArrayBuffer(16),
+    } as unknown as Response);
+    global.fetch = fetchMock;
+
+    const allIds = Object.keys(SYNTHESIZERS) as SystemSoundId[];
+    expect(allIds.length).toBe(30);
+
+    for (const id of allIds) {
+      const fb = FALLBACK_SOUND_MAP[id];
+      expect(fb, `Missing FALLBACK_SOUND_MAP entry for ${id}`).toBeDefined();
+      expect(bundledFiles.has(fb!), `Unexpected fallback asset ${fb} for ${id}`).toBe(true);
+      soundManager.playSystemSound(id);
+    }
+
+    await new Promise((r) => setTimeout(r, 40));
+    const urls = fetchMock.mock.calls.map((c) => String(c[0]));
+    expect(urls.some((u) => u.includes('/sounds/authentic/'))).toBe(false);
+    expect(startSpy).toHaveBeenCalledTimes(30);
+
+    // Master volume and mute update GainNode target value cleanly
+    soundManager.setMasterVolume(0.35);
+    expect(gainSetSpy).toHaveBeenLastCalledWith(0.35, 0);
+    soundManager.setMuted(true);
+    expect(gainSetSpy).toHaveBeenLastCalledWith(0, 0);
+    soundManager.setMuted(false);
+    expect(gainSetSpy).toHaveBeenLastCalledWith(0.35, 0);
+  });
+
+  it('negative-caches decodeAudioData failures cleanly without repeated fetches or unhandled rejections, and detaches listeners on dispose()', async () => {
+    soundManager.__setAuthenticProbeEnabledForTesting(false);
+    soundManager.setSoundScheme('windows-original');
+
+    const removeWindowSpy = vi.spyOn(window, 'removeEventListener');
+    const removeDocSpy = vi.spyOn(document, 'removeEventListener');
+
+    (window as unknown as { AudioContext: unknown }).AudioContext = class {
+      state = 'running';
+      currentTime = 0;
+      destination = {};
+      resume = vi.fn().mockResolvedValue(undefined);
+      createGain = vi.fn().mockReturnValue({
+        gain: { setValueAtTime: vi.fn() },
+        connect: vi.fn(),
+      });
+      decodeAudioData = vi.fn().mockRejectedValue(new Error('EncodingError: corrupt WAV'));
+      close = vi.fn().mockResolvedValue(undefined);
+    };
+
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'audio/wav' }),
+      arrayBuffer: async () => new ArrayBuffer(8),
+    } as unknown as Response);
+    global.fetch = fetchMock;
+
+    soundManager.ensureGestureUnlockListeners();
+    soundManager.unlockAudio();
+
+    const first = await soundManager.loadAuthenticSound('beep.wav');
+    const second = await soundManager.loadAuthenticSound('beep.wav');
+    expect(first).toBeNull();
+    expect(second).toBeNull();
+    expect(soundManager.isSoundFileAvailable('beep.wav')).toBe(false);
+    expect(fetchMock.mock.calls.filter((c) => String(c[0]).includes('beep.wav')).length).toBe(1);
+
+    await expect(soundManager.playSystemSoundWithCompletion('beep')).resolves.toBeUndefined();
+
+    soundManager.dispose();
+    expect(removeDocSpy).toHaveBeenCalledWith('visibilitychange', expect.any(Function));
+    expect(removeWindowSpy).toHaveBeenCalledWith('pointerdown', expect.any(Function), true);
+    expect(removeWindowSpy).toHaveBeenCalledWith('keydown', expect.any(Function), true);
+    expect(removeWindowSpy).toHaveBeenCalledWith('touchend', expect.any(Function), true);
   });
 });

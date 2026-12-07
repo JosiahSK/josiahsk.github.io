@@ -103,6 +103,7 @@ export const FALLBACK_SOUND_MAP: Partial<Record<SystemSoundId, string>> = {
   'menu-open': 'menu-open.wav',
   'menu-close': 'menu-close.wav',
   'menu-navigate': 'menu-navigate.wav',
+  'paint-tool': 'click.wav',
 };
 
 function isTestMode(): boolean {
@@ -124,7 +125,8 @@ class SoundManager {
   private lastPlayedTime: Map<string, number> = new Map();
   private isUnlocked = false;
   private hasPreloadedCore = false;
-  private visibilityListenerAttached = false;
+  private visibilityHandler: (() => void) | null = null;
+  private gestureHandler: (() => void) | null = null;
   private authenticProbeOverrideForTesting: boolean | null = null;
 
   // Audio Buffer Cache & Availability
@@ -161,16 +163,40 @@ class SoundManager {
     return `${base}sounds/${encodeURIComponent(filename)}`;
   }
 
+  public ensureGestureUnlockListeners(): void {
+    if (this.gestureHandler || typeof window === 'undefined') return;
+    const handler = () => {
+      this.unlockAudio();
+      if (this.getAudioContextState() === 'running') {
+        this.removeGestureUnlockListeners();
+      }
+    };
+    this.gestureHandler = handler;
+    window.addEventListener('pointerdown', handler, true);
+    window.addEventListener('keydown', handler, true);
+    window.addEventListener('touchend', handler, true);
+  }
+
+  private removeGestureUnlockListeners(): void {
+    if (!this.gestureHandler || typeof window === 'undefined') return;
+    window.removeEventListener('pointerdown', this.gestureHandler, true);
+    window.removeEventListener('keydown', this.gestureHandler, true);
+    window.removeEventListener('touchend', this.gestureHandler, true);
+    this.gestureHandler = null;
+  }
+
   private attachVisibilityRecovery(): void {
-    if (this.visibilityListenerAttached || typeof document === 'undefined') return;
-    this.visibilityListenerAttached = true;
-    document.addEventListener('visibilitychange', () => {
+    if (this.visibilityHandler || typeof document === 'undefined') return;
+    this.visibilityHandler = () => {
       if (!document.hidden && this.audioCtx && isSuspendedOrInterrupted(this.audioCtx.state)) {
         if (this.settings.soundEnabled && !this.settings.isMuted && this.settings.scheme !== 'no-sounds') {
           this.audioCtx.resume().catch(() => {});
+          // Re-arm gesture listeners in case OS/browser requires a tap after returning to foreground (e.g. iOS Safari)
+          this.ensureGestureUnlockListeners();
         }
       }
-    });
+    };
+    document.addEventListener('visibilitychange', this.visibilityHandler);
   }
 
   public initProfile(persona: Persona): void {
@@ -389,7 +415,6 @@ class SoundManager {
           return null;
         }
 
-        this.fileAvailability.set(filename, true);
         const arrayBuffer = await resp.arrayBuffer();
 
         if (!this.audioCtx) {
@@ -400,12 +425,11 @@ class SoundManager {
         }
 
         const audioBuffer = await this.audioCtx.decodeAudioData(arrayBuffer.slice(0));
+        this.fileAvailability.set(filename, true);
         this.audioBuffers.set(filename, audioBuffer);
         return audioBuffer;
       } catch {
-        if (this.fileAvailability.get(filename) === undefined) {
-          this.fileAvailability.set(filename, false);
-        }
+        this.fileAvailability.set(filename, false);
         return null;
       } finally {
         this.loadingPromises.delete(filename);
@@ -480,16 +504,18 @@ class SoundManager {
         if (cachedBuffer) {
           this.playAudioBuffer(cachedBuffer);
         } else {
-          void this.resolveWavAssetForSound(soundId).then((resolved) => {
-            if (
-              resolved &&
-              this.settings.scheme !== 'no-sounds' &&
-              !this.settings.isMuted &&
-              this.settings.soundEnabled
-            ) {
-              this.playAudioBuffer(resolved.buffer);
-            }
-          });
+          void this.resolveWavAssetForSound(soundId)
+            .then((resolved) => {
+              if (
+                resolved &&
+                this.settings.scheme !== 'no-sounds' &&
+                !this.settings.isMuted &&
+                this.settings.soundEnabled
+              ) {
+                this.playAudioBuffer(resolved.buffer);
+              }
+            })
+            .catch(() => {});
         }
       } else if (this.settings.scheme === 'xp-synthesized') {
         this.playSynthSound(soundId);
@@ -576,9 +602,11 @@ class SoundManager {
 
     const promise = this.executePlayWithCompletion(soundId);
     this.activeCompletionPromises.set(soundId, promise);
-    promise.finally(() => {
-      this.activeCompletionPromises.delete(soundId);
-    });
+    void promise
+      .catch(() => {})
+      .finally(() => {
+        this.activeCompletionPromises.delete(soundId);
+      });
     return promise;
   }
 
@@ -707,7 +735,25 @@ class SoundManager {
     this.authenticProbeOverrideForTesting = enabled;
   }
 
+  private detachListeners(): void {
+    if (this.visibilityHandler && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.visibilityHandler);
+      this.visibilityHandler = null;
+    }
+    this.removeGestureUnlockListeners();
+  }
+
+  public dispose(): void {
+    this.detachListeners();
+    if (this.audioCtx && typeof this.audioCtx.close === 'function') {
+      void this.audioCtx.close().catch(() => {});
+    }
+    this.audioCtx = null;
+    this.masterGain = null;
+  }
+
   public __resetForTesting(): void {
+    this.detachListeners();
     this.audioCtx = null;
     this.masterGain = null;
     this.activePersona = null;
@@ -731,17 +777,7 @@ export const soundManager = new SoundManager();
 
 if (typeof window !== 'undefined') {
   (window as unknown as { __SOUND_MANAGER__?: SoundManager }).__SOUND_MANAGER__ = soundManager;
-  const handleUserGesture = () => {
-    soundManager.unlockAudio();
-    if (soundManager.getAudioContextState() === 'running') {
-      window.removeEventListener('pointerdown', handleUserGesture, true);
-      window.removeEventListener('keydown', handleUserGesture, true);
-      window.removeEventListener('touchend', handleUserGesture, true);
-    }
-  };
-  window.addEventListener('pointerdown', handleUserGesture, true);
-  window.addEventListener('keydown', handleUserGesture, true);
-  window.addEventListener('touchend', handleUserGesture, true);
+  soundManager.ensureGestureUnlockListeners();
 }
 
 export function playSystemSound(soundId: SystemSoundId): void {
