@@ -519,4 +519,77 @@ describe('SoundManager', () => {
     expect(removeWindowSpy).toHaveBeenCalledWith('keydown', expect.any(Function), true);
     expect(removeWindowSpy).toHaveBeenCalledWith('touchend', expect.any(Function), true);
   });
+
+  it('handles iOS-style interrupted AudioContext recovery and PinballAudio mute/volume guards cleanly', async () => {
+    soundManager.__setAuthenticProbeEnabledForTesting(false);
+    soundManager.setSoundScheme('windows-original');
+
+    let ctxState: 'suspended' | 'interrupted' | 'running' = 'running';
+    const startSpy = vi.fn();
+    const resumeSpy = vi.fn(async () => {
+      ctxState = 'running';
+    });
+
+    (window as unknown as { AudioContext: unknown }).AudioContext = class {
+      get state() {
+        return ctxState;
+      }
+      currentTime = 0;
+      destination = {};
+      resume = resumeSpy;
+      createGain = vi.fn().mockReturnValue({
+        gain: {
+          setValueAtTime: vi.fn(),
+          exponentialRampToValueAtTime: vi.fn(),
+        },
+        connect: vi.fn(),
+      });
+      createOscillator = vi.fn().mockReturnValue({
+        type: 'triangle',
+        frequency: { setValueAtTime: vi.fn(), exponentialRampToValueAtTime: vi.fn() },
+        connect: vi.fn(),
+        start: startSpy,
+        stop: vi.fn(),
+      });
+      createBufferSource = vi.fn().mockReturnValue({
+        buffer: null,
+        connect: vi.fn(),
+        start: startSpy,
+        onended: null,
+      });
+      decodeAudioData = vi.fn().mockResolvedValue({ duration: 0.1 } as AudioBuffer);
+      close = vi.fn().mockResolvedValue(undefined);
+    };
+
+    soundManager.unlockAudio();
+    const pinballAudio = new PinballAudio();
+    pinballAudio.unlock();
+
+    // Respect global mute cleanly
+    soundManager.setMuted(true);
+    pinballAudio.play({ type: 'bumper', pitchIndex: 0 });
+    expect(startSpy).not.toHaveBeenCalled();
+
+    soundManager.setMuted(false);
+    soundManager.setMasterVolume(0.6);
+
+    // Simulate OS interruption (e.g. iOS Safari screen lock / phone call)
+    ctxState = 'interrupted';
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+    document.dispatchEvent(new Event('visibilitychange'));
+
+    // Returning to foreground triggers resume + gesture listener recovery
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(ctxState).toBe('running');
+
+    // PinballAudio resumes cleanly from interrupted on play
+    ctxState = 'interrupted';
+    pinballAudio.play({ type: 'launch', charge: 0.9 });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(ctxState).toBe('running');
+    expect(startSpy).toHaveBeenCalled();
+
+    pinballAudio.dispose();
+  });
 });

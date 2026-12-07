@@ -1,4 +1,4 @@
-import { Component, Suspense, createElement, lazy, useState, type ComponentType, type ErrorInfo, type ReactNode } from 'react';
+import { Component, Suspense, createElement, lazy, type ComponentType, type ErrorInfo, type ReactNode } from 'react';
 import type { Persona } from '../app/appState';
 import type { AppDefinition, WindowBounds, WindowId } from '../os/types';
 import { useWindowStore } from '../os/windowStore';
@@ -37,41 +37,128 @@ export interface RegisteredApp extends AppDefinition {
 }
 
 
+export const MAX_RENDER_RETRIES = 2;
+
+export class ChunkLoadFailureError extends Error {
+  public readonly isChunkLoadError = true;
+  public readonly causeError: unknown;
+
+  constructor(causeError: unknown) {
+    const message =
+      causeError instanceof Error
+        ? causeError.message
+        : String(causeError || 'Failed to load application module.');
+    super(message);
+    this.name = 'ChunkLoadError';
+    this.causeError = causeError;
+  }
+}
+
+export function isChunkLoadError(error: unknown): boolean {
+  if (!error) return false;
+  if (
+    typeof error === 'object' &&
+    'isChunkLoadError' in error &&
+    Boolean((error as { isChunkLoadError?: boolean }).isChunkLoadError)
+  ) {
+    return true;
+  }
+  const name = error instanceof Error ? error.name : '';
+  const message = error instanceof Error ? error.message : String(error);
+  if (name === 'ChunkLoadError') {
+    return true;
+  }
+  return /chunkloaderror|failed to fetch dynamically imported module|importing a module script failed|error loading dynamically imported module|loading chunk [\w-]+ failed|loading css chunk|unable to preload css|failed to load module script/i.test(
+    message,
+  );
+}
+
+export const lazyRecoveryActions = {
+  reloadPage: (): void => {
+    if (typeof window !== 'undefined' && window.location) {
+      window.location.reload();
+    }
+  },
+};
+
 interface LazyErrorBoundaryProps {
   appTitle: string;
-  onRetry: () => void;
+  onReloadPage?: () => void;
   children?: ReactNode;
 }
 
 interface LazyErrorBoundaryState {
   hasError: boolean;
   errorMessage: string;
+  isChunkError: boolean;
+  retryCount: number;
 }
 
 /**
- * Isolates lazy-loaded XP application import/render failures inside the window frame
- * so a failed chunk fetch renders a retryable fallback instead of crashing the shell.
+ * Isolates lazy-loaded XP application import and rendering failures inside the window
+ * frame so other open windows and the desktop shell remain functional.
+ * Dynamic import failures require a full page reload because browsers cache rejected
+ * ES module URLs for the lifetime of the tab.
  */
-class LazyWindowErrorBoundary extends Component<LazyErrorBoundaryProps, LazyErrorBoundaryState> {
-  public override state: LazyErrorBoundaryState = { hasError: false, errorMessage: '' };
+export class LazyWindowErrorBoundary extends Component<LazyErrorBoundaryProps, LazyErrorBoundaryState> {
+  public override state: LazyErrorBoundaryState = {
+    hasError: false,
+    errorMessage: '',
+    isChunkError: false,
+    retryCount: 0,
+  };
 
-  public static getDerivedStateFromError(error: Error): LazyErrorBoundaryState {
+  public static getDerivedStateFromError(error: Error): Partial<LazyErrorBoundaryState> {
     return {
       hasError: true,
-      errorMessage: error.message || 'Unable to load application chunk.',
+      errorMessage: error.message || 'Unable to load application.',
+      isChunkError: isChunkLoadError(error),
     };
   }
 
   public override componentDidCatch(error: Error, errorInfo: ErrorInfo): void {
-    console.error(`[${this.props.appTitle}] lazy chunk error boundary caught:`, error, errorInfo);
+    console.error(`[${this.props.appTitle}] error boundary caught:`, error, errorInfo);
   }
+
+  private handleReloadPage = (): void => {
+    if (this.props.onReloadPage) {
+      this.props.onReloadPage();
+      return;
+    }
+    lazyRecoveryActions.reloadPage();
+  };
+
+  private handleRetryRender = (): void => {
+    this.setState((prev) => {
+      if (prev.retryCount >= MAX_RENDER_RETRIES || prev.isChunkError) {
+        return null;
+      }
+      return {
+        hasError: false,
+        errorMessage: '',
+        isChunkError: false,
+        retryCount: prev.retryCount + 1,
+      };
+    });
+  };
 
   public override render(): ReactNode {
     if (this.state.hasError) {
+      const canRetryRender = !this.state.isChunkError && this.state.retryCount < MAX_RENDER_RETRIES;
+      const heading = this.state.isChunkError
+        ? `Failed to load ${this.props.appTitle}.`
+        : `${this.props.appTitle} encountered a rendering error.`;
+      const guidance = this.state.isChunkError
+        ? 'The application module could not be downloaded cleanly. Reload the page to fetch the latest files.'
+        : canRetryRender
+          ? 'You can retry rendering this application or reload the page.'
+          : 'Maximum retry attempts reached. Please reload the page to recover.';
+
       return createElement(
         'div',
         {
           role: 'alert',
+          'data-error-kind': this.state.isChunkError ? 'chunk-load' : 'render',
           style: {
             padding: 16,
             color: '#991b1b',
@@ -79,27 +166,40 @@ class LazyWindowErrorBoundary extends Component<LazyErrorBoundaryProps, LazyErro
             fontFamily: 'Tahoma, Geneva, sans-serif',
           },
         },
+        createElement('p', { style: { margin: '0 0 6px' } }, createElement('strong', null, heading)),
         createElement(
           'p',
-          { style: { margin: '0 0 6px' } },
-          createElement('strong', null, `Failed to load ${this.props.appTitle}.`),
+          { style: { margin: '0 0 6px', fontSize: 11, color: '#1f2937' } },
+          guidance,
         ),
         createElement(
           'p',
-          { style: { margin: '0 0 10px', fontSize: 11, color: '#4b5563' } },
+          { style: { margin: '0 0 12px', fontSize: 11, color: '#4b5563' } },
           this.state.errorMessage,
         ),
         createElement(
-          'button',
-          {
-            type: 'button',
-            onClick: () => {
-              this.setState({ hasError: false, errorMessage: '' });
-              this.props.onRetry();
+          'div',
+          { style: { display: 'inline-flex', gap: 8, justifyContent: 'center' } },
+          canRetryRender
+            ? createElement(
+                'button',
+                {
+                  type: 'button',
+                  onClick: this.handleRetryRender,
+                  style: { padding: '3px 12px', fontSize: 11, cursor: 'pointer' },
+                },
+                'Retry',
+              )
+            : null,
+          createElement(
+            'button',
+            {
+              type: 'button',
+              onClick: this.handleReloadPage,
+              style: { padding: '3px 12px', fontSize: 11, cursor: 'pointer' },
             },
-            style: { padding: '3px 12px', fontSize: 11, cursor: 'pointer' },
-          },
-          'Retry',
+            'Reload Page',
+          ),
         ),
       );
     }
@@ -111,17 +211,15 @@ export function createLazyWindowApp(
   loader: () => Promise<{ default: ComponentType }>,
   loadingLabel: string,
   appTitle = 'application',
+  onReloadPage?: () => void,
 ): ComponentType {
   let cachedLazy: ComponentType | null = null;
 
   return function LazyWindowApp() {
-    const [, setRetryAttempt] = useState(0);
-    // Reuse one lazy() wrapper across normal open/close/reopen; recreated only after a failed load clears cachedLazy.
     if (!cachedLazy) {
       cachedLazy = lazy(() =>
         loader().catch((err) => {
-          cachedLazy = null;
-          throw err;
+          throw isChunkLoadError(err) ? err : new ChunkLoadFailureError(err);
         }),
       );
     }
@@ -130,7 +228,7 @@ export function createLazyWindowApp(
       LazyWindowErrorBoundary,
       {
         appTitle,
-        onRetry: () => setRetryAttempt((attempt) => attempt + 1),
+        onReloadPage,
       },
       createElement(
         Suspense,
